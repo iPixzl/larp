@@ -27,7 +27,7 @@
 const SWITCH: &str = "LARP_PATCH_INSERTQ";
 
 /// Bytes of a thunk page one thunk, its constant and its unwind data take.
-const SLOT: usize = 128;
+pub(super) const SLOT: usize = 128;
 
 /// Sites remembered (patched or refused); past this, sites stay emulated.
 const SITES: usize = 64;
@@ -42,19 +42,19 @@ const EPILOG: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0x10];
 /// 16, as the constant must be for `pand`). The slot ends with room for its
 /// two RUNTIME_FUNCTION entries, written when it is placed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Layout {
+pub(super) struct Layout {
     /// The slot's bytes: code, constant, unwind data.
-    bytes: Vec<u8>,
+    pub(super) bytes: Vec<u8>,
     /// The `ret`, the last byte of code: the first function ends there, a
     /// second (no unwind codes: the return address is at the stack pointer
     /// again) covers it.
-    ret: usize,
+    pub(super) ret: usize,
     /// The unwind data of the code before `ret` (16 bytes allocated by its
     /// 5-byte prolog), and of the `ret`.
-    unwind: usize,
-    unwind_ret: usize,
+    pub(super) unwind: usize,
+    pub(super) unwind_ret: usize,
     /// The two 12-byte RUNTIME_FUNCTION entries.
-    functions: usize,
+    pub(super) functions: usize,
 }
 
 /// The slot of the thunk for `insertq xmm<dst>, xmm<src>, len, index`:
@@ -170,7 +170,7 @@ fn span(at: u64, n: usize) -> Option<(u64, usize)> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch, resumes};
+pub(super) use host::{Pool, configure, patch, resumes};
 
 #[cfg(windows)]
 mod host {
@@ -191,13 +191,13 @@ mod host {
 
     /// Current thunk page and the bytes taken from it (mutated only while
     /// `REPLACING` is held).
-    pub(super) struct Pool {
-        pub(super) page: AtomicU64,
-        pub(super) used: AtomicU64,
+    pub(in crate::console_insn) struct Pool {
+        pub(in crate::console_insn) page: AtomicU64,
+        pub(in crate::console_insn) used: AtomicU64,
     }
 
     impl Pool {
-        pub(super) const fn new() -> Self {
+        pub(in crate::console_insn) const fn new() -> Self {
             Self {
                 page: AtomicU64::new(0),
                 used: AtomicU64::new(0),
@@ -209,7 +209,7 @@ mod host {
         ///
         /// # Safety
         /// The caller serializes mutations to this pool (e.g. holds `REPLACING`).
-        pub(super) unsafe fn place(&self, at: u64, slot: &Layout) -> Result<u64, &'static str> {
+        pub(in crate::console_insn) unsafe fn place(&self, at: u64, slot: &Layout) -> Result<u64, &'static str> {
             let reach = |page: u64| page.abs_diff(at) < (1u64 << 31) - 4096;
             let mut page = self.page.load(Relaxed);
             let mut used = self.used.load(Relaxed) as usize;

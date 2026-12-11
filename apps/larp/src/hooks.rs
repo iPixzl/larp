@@ -166,6 +166,48 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
     );
 }
 
+/// The switch that leaves the title's known `clzero` loops to the emulation.
+const CLZERO_PATCH: &str = "LARP_CLZERO_PATCH";
+
+/// Makes the title's known `clzero` loops (`larp_game::hooks::Hooks::zero_loops`)
+/// calls to native code (`larp_loader::patch_zero_loop`), on a processor
+/// without `clzero`, unless `LARP_CLZERO_PATCH=0`. Each was an
+/// illegal-instruction exception and a question to Windows about the memory
+/// every time it ran, on the title's render thread. Call before the title
+/// runs.
+pub fn zero_loops(blake3_hex: &str, base: usize) {
+    let Some(hooks) = larp_game::hooks::hooks(blake3_hex).filter(|h| !h.zero_loops.is_empty()) else {
+        tracing::debug!("hook: none for this build (clzero loops): they are emulated");
+        return;
+    };
+    if larp_loader::host_has_clzero() {
+        tracing::debug!("hook: the processor has clzero: the title's zeroing loops run as they are");
+        return;
+    }
+    if std::env::var_os(CLZERO_PATCH).is_some() && !larp_core::switch::on(CLZERO_PATCH) {
+        tracing::info!("hook: clzero loops emulated at every run ({CLZERO_PATCH}=0)");
+        return;
+    }
+    let placed = hooks
+        .zero_loops
+        .iter()
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet; each loop's bytes are checked
+        // and no branch enters them but at their first.
+        .filter(|z| match unsafe { larp_loader::patch_zero_loop(base + z.rva, &z.bytes) } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("hook: clzero loop at title+{:#x} left to the emulation: {e}", z.rva);
+                false
+            }
+        })
+        .count();
+    tracing::info!(
+        "hook: {placed} of {} clzero loops call native code ({CLZERO_PATCH}=0 emulates them)",
+        hooks.zero_loops.len()
+    );
+}
+
 /// Whether the title is in its mode without an audio output, as the last
 /// [`audio_output_mode`] saw it.
 static AUDIO_NO_OUTPUT: AtomicBool = AtomicBool::new(false);

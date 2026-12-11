@@ -31,8 +31,17 @@
 //!
 //! `insertq` with immediates is not emulated past its first execution at a
 //! site: it becomes a call to native code ([`insertq_thunk`]).
+//!
+//! The title's `clzero` loops known per build are calls to native code from
+//! the start ([`zero_thunk`], `LARP_CLZERO_PATCH`). For the others, the
+//! regions Windows named writable are remembered for every thread at once
+//! ([`SharedRegions`], `LARP_CLZERO_REGION_CACHE`), for a second each.
 
 mod insertq_thunk;
+mod zero_thunk;
+
+#[cfg(windows)]
+pub use zero_thunk::{host_has_clzero, patch as patch_zero_loop};
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
@@ -79,6 +88,15 @@ const REPORT_FROM: u64 = 1 << 16;
 /// The switch that turns the in-place patch of `monitorx` and `mwaitx` off,
 /// so that each is emulated at every execution (for comparison).
 const PATCH_WAITS: &str = "LARP_PATCH_WAITS";
+/// The switch that turns the process-wide memory of writable regions off
+/// ([`SharedRegions`]): each thread then remembers its own four ([`Regions`]),
+/// as before.
+const REGION_CACHE: &str = "LARP_CLZERO_REGION_CACHE";
+/// The regions remembered for every thread.
+const SHARED_SLOTS: usize = 32;
+/// How long a region is remembered for every thread, in milliseconds: a
+/// region freed or protected meanwhile does not stay writable for longer.
+const SHARED_FOR_MS: u64 = 1000;
 /// The plain encodings of `monitorx` and `mwaitx`, the only ones patched.
 const MONITORX: [u8; 3] = [0x0f, 0x01, 0xfa];
 const MWAITX: [u8; 3] = [0x0f, 0x01, 0xfb];
@@ -598,6 +616,91 @@ impl Regions {
     }
 }
 
+/// One region remembered for every thread: written under a sequence number
+/// (odd while it changes), so a reader takes the four values whole or not at
+/// all.
+struct SharedSlot {
+    seq: AtomicU64,
+    start: AtomicU64,
+    end: AtomicU64,
+    /// The time (milliseconds) until which it is good; 0: empty.
+    until: AtomicU64,
+}
+
+/// Writable regions Windows named, remembered for every thread for
+/// [`SHARED_FOR_MS`]: a thread that zeroes in a region another thread asked
+/// about does not ask again. Lock-free for readers; one writer at a time,
+/// and a writer that finds another at work does not remember (it asks again
+/// next time). Nothing allocates or blocks.
+struct SharedRegions {
+    slots: [SharedSlot; SHARED_SLOTS],
+    next: AtomicU64,
+    writing: std::sync::atomic::AtomicBool,
+}
+
+impl SharedRegions {
+    const fn new() -> SharedRegions {
+        SharedRegions {
+            slots: [const {
+                SharedSlot {
+                    seq: AtomicU64::new(0),
+                    start: AtomicU64::new(0),
+                    end: AtomicU64::new(0),
+                    until: AtomicU64::new(0),
+                }
+            }; SHARED_SLOTS],
+            next: AtomicU64::new(0),
+            writing: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The end of a region good at `now` that holds `at`.
+    fn find(&self, at: u64, now: u64) -> Option<u64> {
+        use std::sync::atomic::{Ordering::Acquire, fence};
+        self.slots.iter().find_map(|slot| {
+            let before = slot.seq.load(Acquire);
+            if before & 1 != 0 {
+                return None;
+            }
+            let (start, end, until) = (slot.start.load(Relaxed), slot.end.load(Relaxed), slot.until.load(Relaxed));
+            fence(Acquire);
+            if slot.seq.load(Relaxed) != before {
+                return None;
+            }
+            (now < until && start <= at && at < end).then_some(end)
+        })
+    }
+
+    /// Remembers `[start, end)` until `now` + [`SHARED_FOR_MS`]: in the slot
+    /// that has the same start, else an empty or spent one, else the next in
+    /// turn. Nothing when another thread is writing.
+    fn remember(&self, start: u64, end: u64, now: u64) {
+        use std::sync::atomic::{
+            Ordering::{Acquire, Release},
+            fence,
+        };
+        if self.writing.swap(true, Acquire) {
+            return;
+        }
+        let i = self
+            .slots
+            .iter()
+            .position(|s| s.start.load(Relaxed) == start && s.until.load(Relaxed) != 0)
+            .or_else(|| self.slots.iter().position(|s| s.until.load(Relaxed) <= now))
+            .unwrap_or_else(|| (self.next.fetch_add(1, Relaxed) % SHARED_SLOTS as u64) as usize);
+        if let Some(slot) = self.slots.get(i) {
+            let seq = slot.seq.load(Relaxed);
+            slot.seq.store(seq.wrapping_add(1), Relaxed);
+            fence(Release);
+            slot.start.store(start, Relaxed);
+            slot.end.store(end, Relaxed);
+            slot.until.store(now.saturating_add(SHARED_FOR_MS).max(1), Relaxed);
+            slot.seq.store(seq.wrapping_add(2), Release);
+        }
+        self.writing.store(false, Release);
+    }
+}
+
 /// Answers Windows gave a thread about the page after an instruction's: the
 /// instruction's address, whether that page is readable, and the answers left
 /// (0: the slot is empty).
@@ -649,6 +752,12 @@ static BY_KIND: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.l
 /// `monitorx` and `mwaitx` are patched where they fault ([`configure`]).
 #[cfg(windows)]
 static PATCHING: AtomicBool = AtomicBool::new(false);
+/// Writable regions are remembered for every thread ([`SharedRegions`],
+/// [`configure`]).
+#[cfg(windows)]
+static SHARING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static SHARED: SharedRegions = SharedRegions::new();
 /// The wait sites tried ([`patch_wait`]).
 #[cfg(windows)]
 static WAIT_SITES: Sites = Sites::new();
@@ -682,6 +791,12 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 pub(crate) fn configure() {
     insertq_thunk::configure();
+    let sharing = std::env::var_os(REGION_CACHE).is_none() || larp_core::switch::on(REGION_CACHE);
+    SHARING.store(sharing, Relaxed);
+    tracing::info!(
+        "console instructions: writable regions remembered {} ({REGION_CACHE})",
+        if sharing { "for every thread, a second each" } else { "per thread, as before" }
+    );
     use std::arch::x86_64::__cpuid;
     // CPUID 8000_0001h ECX bit 29: MONITORX and MWAITX; the extended leaf is
     // read only when the processor says it has it.
@@ -1115,6 +1230,16 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 /// thread remembers no such region.
 #[cfg(windows)]
 fn writable_end(at: u64) -> Option<u64> {
+    if SHARING.load(Relaxed) {
+        // SAFETY: no arguments; reads the system's tick count.
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        if let Some(end) = SHARED.find(at, now) {
+            return Some(end);
+        }
+        let (start, end) = writable_region(at)?;
+        SHARED.remember(start, end, now);
+        return Some(end);
+    }
     let remembered = REGIONS.try_with(|r| {
         let mut regions = r.get();
         let end = regions.find(at);
@@ -1124,6 +1249,19 @@ fn writable_end(at: u64) -> Option<u64> {
     if let Ok(Some(end)) = remembered {
         return Some(end);
     }
+    let (start, end) = writable_region(at)?;
+    let _ = REGIONS.try_with(|r| {
+        let mut regions = r.get();
+        regions.remember(start, end);
+        r.set(regions);
+    });
+    Some(end)
+}
+
+/// The writable region Windows names for `at` (start, end); None if `at`
+/// may not be written.
+#[cfg(windows)]
+fn writable_region(at: u64) -> Option<(u64, u64)> {
     let info = query(at)?;
     let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
     if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)
@@ -1131,13 +1269,7 @@ fn writable_end(at: u64) -> Option<u64> {
         return None;
     }
     let start = info.BaseAddress as u64;
-    let end = start.saturating_add(info.RegionSize as u64);
-    let _ = REGIONS.try_with(|r| {
-        let mut regions = r.get();
-        regions.remember(start, end);
-        r.set(regions);
-    });
-    Some(end)
+    Some((start, start.saturating_add(info.RegionSize as u64)))
 }
 
 /// Whether the page after the one holding `rip` is readable, asked once per
@@ -1224,9 +1356,66 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ANSWER_USES, Answers, MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, SITES, Sites,
-        Span, Splice, classify, retry_undecoded, span, splice, wait_patch,
+        ANSWER_USES, Answers, MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, SHARED_FOR_MS,
+        SHARED_SLOTS, SITES, SharedRegions, Sites, Span, Splice, classify, retry_undecoded, span,
+        splice, wait_patch,
     };
+
+    #[test]
+    fn a_shared_region_answers_every_thread_until_it_is_spent() {
+        let shared = SharedRegions::new();
+        assert_eq!(shared.find(0x1000, 5), None);
+        shared.remember(0x1000, 0x9000, 5);
+        assert_eq!(shared.find(0x1000, 5), Some(0x9000));
+        assert_eq!(shared.find(0x8FFF, 5 + SHARED_FOR_MS - 1), Some(0x9000));
+        // Outside it, or once spent: Windows is asked again.
+        assert_eq!(shared.find(0x9000, 5), None);
+        assert_eq!(shared.find(0xFFF, 5), None);
+        assert_eq!(shared.find(0x1000, 5 + SHARED_FOR_MS), None);
+        // Asked again, the region is refreshed in its slot, not taken twice.
+        shared.remember(0x1000, 0xA000, 5 + SHARED_FOR_MS);
+        assert_eq!(shared.find(0x9500, 5 + SHARED_FOR_MS), Some(0xA000));
+        let used = shared.slots.iter().filter(|s| s.until.load(std::sync::atomic::Ordering::Relaxed) != 0).count();
+        assert_eq!(used, 1);
+        // Other threads see it.
+        std::thread::scope(|s| {
+            s.spawn(|| assert_eq!(shared.find(0x2000, 6 + SHARED_FOR_MS), Some(0xA000)));
+        });
+    }
+
+    #[test]
+    fn shared_regions_take_spent_slots_then_turns() {
+        let shared = SharedRegions::new();
+        for i in 0..SHARED_SLOTS as u64 {
+            shared.remember(0x10_0000 * (i + 1), 0x10_0000 * (i + 1) + 0x1000, 0);
+        }
+        for i in 0..SHARED_SLOTS as u64 {
+            assert!(shared.find(0x10_0000 * (i + 1), 0).is_some(), "region {i}");
+        }
+        // Full: one more takes a slot in turn; the rest stay.
+        shared.remember(0x7000_0000, 0x7000_1000, 1);
+        assert_eq!(shared.find(0x7000_0000, 1), Some(0x7000_1000));
+        let kept = (0..SHARED_SLOTS as u64).filter(|i| shared.find(0x10_0000 * (i + 1), 1).is_some()).count();
+        assert_eq!(kept, SHARED_SLOTS - 1);
+        // Once all are spent, a new one takes a spent slot.
+        shared.remember(0x7100_0000, 0x7100_1000, SHARED_FOR_MS + 2);
+        assert_eq!(shared.find(0x7100_0000, SHARED_FOR_MS + 2), Some(0x7100_1000));
+    }
+
+    #[test]
+    fn a_writer_at_work_keeps_others_from_writing_and_readers_from_torn_slots() {
+        let shared = SharedRegions::new();
+        shared.writing.store(true, std::sync::atomic::Ordering::Relaxed);
+        shared.remember(0x1000, 0x2000, 0);
+        assert_eq!(shared.find(0x1000, 0), None);
+        shared.writing.store(false, std::sync::atomic::Ordering::Relaxed);
+        // A slot mid-write (odd sequence) is skipped.
+        shared.remember(0x1000, 0x2000, 0);
+        shared.slots[0].seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(shared.find(0x1000, 0), None);
+        shared.slots[0].seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(shared.find(0x1000, 0), Some(0x2000));
+    }
 
     /// A span's bytes as the value [`splice`] takes.
     fn value(bytes: [u8; 16]) -> u128 {

@@ -1386,9 +1386,39 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// The title's `clzero` zeroing loops that run every frame on its render
+    /// thread (`larp_loader::patch_zero_loop`): on a processor without
+    /// `clzero` each was an illegal-instruction exception with a question to
+    /// Windows about the memory, 37% of the excess of the late frames of an
+    /// ADS trace. Each becomes a call to native code doing the same.
+    pub zero_loops: &'static [ZeroLoop],
 }
 
+/// One `clzero` loop of the title's, 12 bytes: `clzero` (`0F 01 FC`), `add
+/// rax, 40h` (`48 83 C0 40`), `cmp rax, <limit>` (3 bytes), `jb` back to the
+/// `clzero` (`72 F4`). No branch enters its bytes but at the `clzero`.
+#[derive(Debug, Clone, Copy)]
+pub struct ZeroLoop {
+    pub rva: usize,
+    pub bytes: [u8; 12],
+}
+
+/// The five loops of 1.0.2.1's function at title+0x4E8AA10, which zeroes
+/// five ranges of an object (`rcx + 40h` to `rcx + 7440h`) one after the
+/// other, limits r10, r10, r9, r8 and rdx. After each loop RAX is loaded
+/// anew and the flags are set again before anything reads them, and the
+/// last is followed by `vxorps` and `movabs rax` (scanned: no branch in the
+/// image targets the bytes after a loop's first).
+const ZERO_LOOPS_1_0_2_1: &[ZeroLoop] = &[
+    ZeroLoop { rva: 0x4E8_AA70, bytes: [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xD0, 0x72, 0xF4] },
+    ZeroLoop { rva: 0x4E8_AA90, bytes: [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xD0, 0x72, 0xF4] },
+    ZeroLoop { rva: 0x4E8_AAB0, bytes: [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xC8, 0x72, 0xF4] },
+    ZeroLoop { rva: 0x4E8_AAD0, bytes: [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xC0, 0x72, 0xF4] },
+    ZeroLoop { rva: 0x4E8_AAF0, bytes: [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4] },
+];
+
 const HOOKS: &[Hooks] = &[Hooks {
+    zero_loops: ZERO_LOOPS_1_0_2_1,
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     fence_wait: Some(FenceWait {
         wait: Function {
