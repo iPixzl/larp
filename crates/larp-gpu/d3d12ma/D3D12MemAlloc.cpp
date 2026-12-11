@@ -4842,6 +4842,10 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+// larp: the worst case of `CreateAllocationRequest` below searches only the lists that can hold
+// the allocation (`larp_d3d12ma_create`, LARP_TEXHEAP_FAST_SEARCH); false: every list, as released.
+bool g_LarpTlsfNarrowSearch = true;
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4985,7 +4989,22 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // larp: a list below allocSize's holds only blocks smaller than allocSize (a block's list grows
+    // with its size), and when FindFreeBlock finds no block from sizeForNextList's list on, those
+    // lists are all empty: neither can hold the allocation, so only the lists between are searched,
+    // with the same result. In a pool of many heaps with fragmented free space every heap that could
+    // not take a texture walked every free block it has, 15 ms a frame in a trace.
+    UINT32 searchEnd = m_ListsCount;
+    if (g_LarpTlsfNarrowSearch)
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)

@@ -490,6 +490,76 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
+/// Host textures of the registry made ahead of their drain
+/// ([`make_texture_ahead`]), those asked for, and those already decided when their
+/// turn came.
+static MADE_AHEAD: AtomicU64 = AtomicU64::new(0);
+static AHEAD_ASKED: AtomicU64 = AtomicU64::new(0);
+static AHEAD_DECIDED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether host textures that a drain will need are made ahead of it on a
+/// thread of their own ([`make_texture_ahead`]).
+fn precreate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_TEXTURE_PRECREATE", "host textures made ahead of their drain")
+}
+
+/// Has `hosted`'s texture made ahead, on a thread of its own, when it is not
+/// made yet (`LARP_TEXTURE_PRECREATE`, default on): a texture that a queued
+/// upload, card copy or exchange of a mip handle names (`crate::mips`) is
+/// otherwise made where the drain first needs it, on the flip thread ahead
+/// of a submission (`Host::mips_send`): a placement in a heap, up to tens of
+/// milliseconds a frame in a trace of aiming. The drain's own making stays
+/// as it was ([`Hosted::texture`]): it finds the texture made, waits for
+/// the making under way (that texture's alone), or makes it itself where
+/// the thread has not come to it. The texture is the same either way: the
+/// same description, state, heap and piece rules, placed resident (none of
+/// these is a committed texture of the paging queue's, `crate::residency`),
+/// and in the copy-destination state until its drain. The thread holds only
+/// a weak reference: a texture released before its turn is not made.
+pub(crate) fn make_texture_ahead(hosted: &Arc<Hosted>) {
+    if hosted.decided() || !precreate() {
+        return;
+    }
+    struct Ask(std::sync::Weak<Hosted>);
+    static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Ask>>>> = std::sync::OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Ask>();
+        let work = move || {
+            crate::host::frame_thread();
+            for Ask(weak) in receive {
+                let Some(hosted) = weak.upgrade() else { continue };
+                if hosted.decided() {
+                    AHEAD_DECIDED.fetch_add(1, Relaxed);
+                    continue;
+                }
+                let _zone = larp_tracy::zone!("texture events: a host texture made ahead");
+                let _ = hosted.texture(Maker::Ahead);
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                let made = MADE_AHEAD.load(Relaxed);
+                if made.is_power_of_two() && made >= 256 && SAID.swap(made, Relaxed) != made {
+                    tracing::debug!(
+                        made,
+                        asked = AHEAD_ASKED.load(Relaxed),
+                        decided_before = AHEAD_DECIDED.load(Relaxed),
+                        "texture events: host textures made ahead of their drain"
+                    );
+                }
+            }
+        };
+        match std::thread::Builder::new().name("larp-textures-ahead".into()).spawn(work) {
+            Ok(_) => Some(Mutex::new(send)),
+            Err(e) => {
+                tracing::warn!("texture events: no thread to make host textures ahead: {e}");
+                None
+            }
+        }
+    });
+    if let Some(send) = thread {
+        AHEAD_ASKED.fetch_add(1, Relaxed);
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(Ask(Arc::downgrade(hosted)));
+    }
+}
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
@@ -501,6 +571,8 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// The thread that makes them ahead of their drain ([`make_texture_ahead`]).
+    Ahead = 3,
 }
 
 impl Hosted {
@@ -576,14 +648,23 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, placed)) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
                 // SAFETY: plain queries on a live resource and device.
                 let (made, bytes) = unsafe {
                     let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                    // The bytes its placing took, what the device answers
+                    // for the description it was placed with (the same
+                    // question, `crate::texheap`); asked again without the
+                    // cache, as before.
+                    let bytes = if crate::texheap::info_cache() && placed != 0 {
+                        placed
+                    } else {
+                        host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes
+                    };
+                    (made, bytes)
                 };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
@@ -604,11 +685,20 @@ impl Hosted {
                 sized[0].fetch_add(1, Relaxed);
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
+                match MADE_BY.get(by as usize) {
+                    Some(made_by) => made_by.fetch_add(1, Relaxed),
+                    None => MADE_AHEAD.fetch_add(1, Relaxed),
+                };
                 Some((texture, bytes))
             })
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    /// Whether its making was decided: made, or refused for good (or being
+    /// made now, by a thread that holds its cell).
+    fn decided(&self) -> bool {
+        self.made.get().is_some()
     }
 
     /// The texture if it was made.
