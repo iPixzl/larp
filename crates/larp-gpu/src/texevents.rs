@@ -1253,10 +1253,25 @@ fn ahead(used: Option<u64>, spares: usize, making: bool) -> bool {
     used.is_some_and(|used| used > ARENA / 2) && spares == 0 && !making
 }
 
+/// [`ahead`] with `LARP_UPLOAD_ARENA_AHEAD` (default on): the next arena is
+/// asked for once a quarter of the current one is cut (half left a burst
+/// 4 ms between the ask and running out, while the arena thread itself
+/// waited for a heap), and the spares are topped up to [`SPARES`] whenever
+/// one is short, not only once none is left. Nothing before the first
+/// arena (that one is made by the first cut), nor while one is being made.
+fn ahead_early(used: Option<u64>, spares: usize, making: bool) -> bool {
+    if making || spares >= SPARES {
+        return false;
+    }
+    used.is_some_and(|used| spares > 0 || used > ARENA / 4)
+}
+
 impl Queue {
-    /// [`ahead`] for this queue; if so, notes the arena as being made.
+    /// [`ahead`] (or [`ahead_early`]) for this queue; if so, notes the arena
+    /// as being made.
     fn make_ahead(&mut self) -> bool {
-        let go = ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making);
+        let rule = if crate::perf_flags::upload_arena_ahead() { ahead_early } else { ahead };
+        let go = rule(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making);
         if go {
             self.making = true;
         }
@@ -5254,7 +5269,7 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod arena_tests {
-    use super::{ARENA, Short, ahead, short};
+    use super::{ARENA, SPARES, Short, ahead, ahead_early, short};
 
     #[test]
     fn a_cut_short_of_room_takes_a_spare_then_waits_then_makes() {
@@ -5277,5 +5292,21 @@ mod arena_tests {
         assert!(ahead(Some(ARENA), 0, false));
         assert!(!ahead(Some(ARENA), 1, false), "a spare is there already");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
+    }
+
+    #[test]
+    fn early_ahead_asks_at_a_quarter_and_tops_the_spares_up() {
+        assert!(!ahead_early(None, 0, false), "the first arena is the first cut's");
+        assert!(!ahead_early(Some(0), 0, false));
+        assert!(!ahead_early(Some(ARENA / 4), 0, false));
+        assert!(ahead_early(Some(ARENA / 4 + 512), 0, false), "past a quarter");
+        assert!(!ahead(Some(ARENA / 4 + 512), 0, false), "the old rule waited for half");
+        // A spare short of the target is made again at once, however little
+        // of the current arena is cut (a spare was just installed).
+        assert!(ahead_early(Some(0), SPARES - 1, false));
+        assert!(!ahead(Some(ARENA), SPARES - 1, false), "the old rule waited for none");
+        assert!(!ahead_early(Some(ARENA), SPARES, false), "spares full");
+        assert!(!ahead_early(Some(ARENA), 0, true), "one is being made");
+        assert!(!ahead_early(Some(0), SPARES - 1, true), "one is being made");
     }
 }
