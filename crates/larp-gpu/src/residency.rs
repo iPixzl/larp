@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
-    ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    ID3D12Device, ID3D12Device1, ID3D12Device3, ID3D12Fence, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -205,6 +205,231 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     }
 }
 
+// ---------------------------------------------------------------------------
+// Asynchronous residency (`LARP_ASYNC_RESIDENT`, default on).
+//
+// A committed resource is made resident by its creation: the creating thread
+// waits for the paging (and, on NVIDIA's driver, for a lock other creations
+// hold), 100 to 145 ms a texture in a trace of the phone's opening, on the
+// title's threads. A read-only title texture is instead created with
+// `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` and handed to the paging queue
+// (`ID3D12Device3::EnqueueMakeResident`), which signals a fence of ours when
+// it is resident; the creating thread goes on at once.
+//
+// What the card may not do is touch it before that signal. It reaches it two
+// ways, and both wait:
+// - a list recorded after the creation: every host queue is told to wait for
+//   the fences still pending before what is sent to it ([`gate`], called by
+//   `Host::with_queue` and before the copy queue's sends), so no list sent
+//   after a creation runs before its texture is resident;
+// - a descriptor written into a heap a list already sent may read (the
+//   title's view heaps are rewritten in place): the thread writing a view of
+//   a texture still pending waits for its fence first ([`settle`]).
+// Where `ID3D12Device3` or the enqueue is refused, the texture is created as
+// before, resident ([`enqueue`] false: the caller creates it again so).
+// ---------------------------------------------------------------------------
+
+/// A fence of ours the paging queue signals, and the value of its last
+/// signal asked for.
+struct PagingFence {
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+/// A resource whose residency is still on its way: its address (as a key
+/// only), the fence and value that say it is there, the host queues (by
+/// address) already told to wait for it.
+struct Pending {
+    resource: usize,
+    fence: ID3D12Fence,
+    value: u64,
+    waited: Vec<usize>,
+}
+
+struct Paging {
+    device: ID3D12Device3,
+    /// Fences whose last signal came, for the next enqueue (one fence per
+    /// enqueue in flight: the paging queue need not signal them in order).
+    free: Vec<PagingFence>,
+    pending: Vec<Pending>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the table is behind its mutex.
+unsafe impl Send for Paging {}
+
+/// `None`: not tried yet; `Some(None)`: off or not available.
+static PAGING: std::sync::Mutex<Option<Option<Paging>>> = std::sync::Mutex::new(None);
+
+/// Entries in [`Paging::pending`]: 0 lets [`gate`] and [`settle`] go by
+/// without the lock.
+static PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// Textures made resident asynchronously, enqueues refused, CPU waits in
+/// [`settle`], queue waits put by [`gate`].
+static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn paging() -> std::sync::MutexGuard<'static, Option<Option<Paging>>> {
+    PAGING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The heap flag to create a read-only title texture with: not resident
+/// when asynchronous residency is on and available on `device` (then the
+/// creator must call [`enqueue`] on what it made, before anything else sees
+/// it), else none.
+pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, D3D12_HEAP_FLAG_NONE};
+    let mut g = paging();
+    let on = g
+        .get_or_insert_with(|| {
+            if !crate::perf_flags::async_resident() {
+                return None;
+            }
+            match device.cast::<ID3D12Device3>() {
+                Ok(device) => {
+                    tracing::info!("residency: new read-only textures made resident by the paging queue (LARP_ASYNC_RESIDENT)");
+                    Some(Paging { device, free: Vec::new(), pending: Vec::new() })
+                }
+                Err(e) => {
+                    tracing::info!(error = %e, "residency: no ID3D12Device3; textures made resident at their creation");
+                    None
+                }
+            }
+        })
+        .is_some();
+    if on { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+}
+
+/// Hands `resource`, created not resident ([`texture_heap_flag`]), to the
+/// paging queue. `false` where that was refused: the caller lets it go and
+/// creates it resident, as before.
+pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, D3D12_RESIDENCY_FLAG_NONE};
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
+        return false;
+    };
+    // The fence (and the device) taken under the lock; the driver calls are
+    // made with it let go, so that [`gate`] never waits behind them. Nothing
+    // else sees `resource` before this returns, so its entry needs to be in
+    // the table only by then.
+    let (paging_device, free) = {
+        let mut g = paging();
+        let Some(Some(p)) = g.as_mut() else {
+            return false;
+        };
+        (p.device.clone(), p.free.pop())
+    };
+    let mut f = match free {
+        Some(f) => f,
+        // SAFETY: a plain creation.
+        None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
+            Ok(fence) => PagingFence { fence, value: 0 },
+            Err(_) => {
+                ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        },
+    };
+    let value = f.value + 1;
+    // SAFETY: a live pageable of the device and a fence of ours, used by
+    // this enqueue alone; the paging queue signals `value` once it is resident.
+    let asked = unsafe { paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &f.fence, value) };
+    let mut g = paging();
+    let Some(Some(p)) = g.as_mut() else {
+        return false;
+    };
+    if let Err(e) = asked {
+        p.free.push(f);
+        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(error = %e, "residency: EnqueueMakeResident refused; that texture made resident at its creation (said once)");
+        }
+        return false;
+    }
+    f.value = value;
+    p.pending.push(Pending { resource: resource.as_raw() as usize, fence: f.fence, value, waited: Vec::new() });
+    PENDING.store(p.pending.len() as u64, Ordering::Release);
+    ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Takes the entries whose fence came out of the table, their fences back
+/// for the next enqueues.
+fn prune(p: &mut Paging) {
+    let mut i = 0;
+    while i < p.pending.len() {
+        // SAFETY: a plain query (`u64::MAX` once the device is removed).
+        if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
+            let done = p.pending.swap_remove(i);
+            p.free.push(PagingFence { fence: done.fence, value: done.value });
+        } else {
+            i += 1;
+        }
+    }
+    PENDING.store(p.pending.len() as u64, Ordering::Release);
+}
+
+/// Before anything is sent to `queue` (lists, tile mappings): the queue
+/// waits for every residency still pending it was not told to wait for yet.
+/// Called by the thread sending to it, in the same order as the sends.
+pub(crate) fn gate(queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) {
+    if PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let key = queue.as_raw() as usize;
+    let mut g = paging();
+    let Some(Some(p)) = g.as_mut() else { return };
+    prune(p);
+    for e in &mut p.pending {
+        if e.waited.contains(&key) {
+            continue;
+        }
+        // SAFETY: our queue and a fence of ours.
+        match unsafe { queue.Wait(&e.fence, e.value) } {
+            Ok(()) => {
+                e.waited.push(key);
+                ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                // Only a removed device refuses a wait: what is sent then
+                // does not run anyway.
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
+                }
+            }
+        }
+    }
+}
+
+/// Before a view of `resource` is written where a list already sent may
+/// read it: waits (on this thread) until the resource is resident, if its
+/// residency is still pending.
+pub(crate) fn settle(resource: &ID3D12Resource) {
+    if PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let key = resource.as_raw() as usize;
+    let wait = {
+        let mut g = paging();
+        let Some(Some(p)) = g.as_mut() else { return };
+        prune(p);
+        p.pending.iter().find(|e| e.resource == key).map(|e| (e.fence.clone(), e.value))
+    };
+    if let Some((fence, value)) = wait {
+        ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        let _zone = larp_tracy::zone!("residency: a view waits for its texture");
+        // SAFETY: a fence of ours; no event: returns once the value is reached.
+        let _ = unsafe { fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default()) };
+    }
+}
+
+/// For the line of `crate::made`: textures made resident asynchronously,
+/// enqueues refused, views that waited, queue waits.
+pub(crate) fn async_counts() -> [u64; 4] {
+    ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
 #[cfg(test)]
 pub(crate) fn counts() -> [u64; 4] {
     [
@@ -364,5 +589,77 @@ mod tests {
         assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
         assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
+    }
+
+    /// A texture created not resident goes to the paging queue; a queue
+    /// gated behind it runs once it is resident (the signal sent after the
+    /// gate comes), a view's settle returns, and the entry leaves the table.
+    /// Skipped without a D3D12 device or with the switch off.
+    #[test]
+    fn a_texture_made_not_resident_is_waited_for_by_the_queue_and_its_views() {
+        use std::sync::atomic::Ordering;
+
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
+            D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ID3D12CommandQueue, ID3D12Fence,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        let flag = super::texture_heap_flag(&device);
+        if flag != D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT {
+            eprintln!("asynchronous residency off or unavailable: skipped");
+            return;
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed texture creation.
+        unsafe { device.CreateCommittedResource(&heap, flag, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture) }
+            .expect("a texture created not resident");
+        let texture = texture.expect("a texture");
+        let before = super::async_counts();
+        assert!(super::enqueue(&device, &texture), "the paging queue takes it");
+
+        // SAFETY: plain queue and fence creation.
+        let queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+        }
+        .expect("a queue");
+        // SAFETY: as above.
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        super::gate(&queue);
+        // Told once per queue: a second gate puts no second wait.
+        let waits = super::async_counts()[3];
+        super::gate(&queue);
+        assert!(super::async_counts()[3] == waits || super::PENDING.load(Ordering::Acquire) == 0);
+        // SAFETY: our queue and fence; no event: returns once reached.
+        unsafe { queue.Signal(&fence, 1) }.expect("a signal");
+        // SAFETY: as above.
+        unsafe { fence.SetEventOnCompletion(1, HANDLE::default()) }.expect("the queue ran past the gate");
+        super::settle(&texture);
+        super::settle(&texture);
+        assert_eq!(super::PENDING.load(Ordering::Acquire), 0, "resident: out of the table");
+        let after = super::async_counts();
+        assert_eq!(after[0] - before[0], 1);
+        assert_eq!(after[1], before[1], "no enqueue refused");
     }
 }

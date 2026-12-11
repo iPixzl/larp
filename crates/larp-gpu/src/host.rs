@@ -8914,6 +8914,7 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
+                        crate::residency::gate(&self.copy_queue);
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
@@ -8945,6 +8946,7 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
+                    crate::residency::gate(&self.copy_queue);
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -11279,7 +11281,11 @@ impl Host {
     /// graphics queue submissions or signals inside the display driver.
     #[inline]
     fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
-        with_graphics_lock_for(&self.graphics_queue_lock, queue, || f(&self.queues[queue]))
+        with_graphics_lock_for(&self.graphics_queue_lock, queue, || {
+            // Behind the residency of textures made since (`crate::residency`).
+            crate::residency::gate(&self.queues[queue]);
+            f(&self.queues[queue])
+        })
     }
 
     /// Presents `swap_chain` while holding `graphics_queue_lock` so the
