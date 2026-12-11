@@ -103,6 +103,27 @@ pub(crate) fn async_resident() -> bool {
     env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of new read-only textures")
 }
 
+/// With [`upload_arena_shared`]: the next texture-upload arena is made
+/// ahead once a quarter of the current one is cut (not half), and the spare
+/// arenas are topped up whenever one is short, not only at none
+/// (`LARP_UPLOAD_ARENA_AHEAD`, default on).
+#[inline]
+pub(crate) fn upload_arena_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_UPLOAD_ARENA_AHEAD", "texture upload arenas asked for at a quarter, spares topped up")
+}
+
+/// Empty heaps of upload memory for placed buffers (`crate::heaps`) are
+/// kept up to the session's peak (at most `RETAIN_MOST`) instead of released
+/// at once, and released by the once-a-second sweep only after they stood
+/// idle, outside a burst, or at once when the PC's memory shared with the
+/// card runs low (`LARP_UPLOAD_HEAP_RETAIN`, default on).
+#[inline]
+pub(crate) fn upload_heap_retain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "empty upload heaps kept up to the peak, released late")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
